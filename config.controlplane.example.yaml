@@ -1,0 +1,30 @@
+# Firefly configuration for control plane mode: real certificates from your
+# CyberArk Certificate Manager SaaS tenant (Workload Identity Manager add-on).
+#
+# Copy this file, fill in your values, and pass it with --config:
+#   cp config.controlplane.example.yaml config.controlplane.yaml
+#   python3 firefly_serve.py --accept-terms --firefly-bin ./firefly --config config.controlplane.yaml
+#
+# Policies and the issuing CA come from the control plane, so there is no
+# 'policies' or 'signer' section here. The scripts fill in
+# server.rest.uds.socketPath and replace {hostname} with this machine's hostname.
+# Relative paths are resolved from this file's directory; ~ works too.
+
+bootstrap:
+  vaas:
+    # Regional API: US https://api.venafi.cloud, EU https://api.venafi.eu,
+    # UK https://api.uk.venafi.cloud, AU https://api.au.venafi.cloud
+    url: https://api.venafi.cloud
+    auth:
+      clientID: 00000000-0000-0000-0000-000000000000   # service account client ID (a UUID)
+      privateKeyFile: ~/firefly/svc-account.key        # chmod 600
+    csr:
+      # Unique per host: the control plane adds a suffix and uses it as the CN
+      # of this Firefly's CA certificate.
+      instanceNaming: "{hostname}"
+
+    # HSM (Luna) only, with the firefly-pkcs11 binary. UNTESTED. Slot and PIN
+    # are set in the control plane's Sub CA provider ("Require HSM"), not here.
+    # Find your library path with: grep LibUNIX64 /etc/Chrystoki.conf
+    # pkcs11:
+    #   clientLibraryPath: /usr/safenet/lunaclient/lib/libCryptoki2_64.so

@@ -4,28 +4,34 @@ Run CyberArk Workload Identity Manager (formerly Venafi Firefly) in the
 foreground, listening only on a Unix domain socket, until you stop it
 (Ctrl-C or SIGTERM). Request certificates with firefly_client.py.
 
-Standard library only; no pip packages needed.
+Firefly's settings (mode, CA, policies, service account) come from a
+config file: config.yaml next to this script, or --config FILE. The file
+decides the mode:
+  bootstrap.selfSigned  developer mode: self-signed CA, local policies
+  bootstrap.vaas        control plane mode (CyberArk Certificate Manager SaaS)
+See config.controlplane.example.yaml for the control plane version.
 
-Developer mode (self-signed CA, no account, no network):
-  python3 firefly_serve.py --dev --accept-terms --firefly-bin /usr/local/bin/firefly
+  python3 firefly_serve.py --accept-terms --firefly-bin ./firefly
+  python3 firefly_serve.py --accept-terms --firefly-bin ./firefly \\
+      --config config.controlplane.yaml
 
-Control plane mode (CyberArk Certificate Manager SaaS):
-  python3 firefly_serve.py --accept-terms --firefly-bin /usr/local/bin/firefly \\
-      --client-id <service-account-uuid> --key-file ~/firefly/svc-account.key
-
-Control plane mode with an HSM (e.g. Luna), firefly-pkcs11 binary (UNTESTED):
-  python3 firefly_serve.py --accept-terms --firefly-bin /usr/local/bin/firefly-pkcs11 \\
-      --client-id <uuid> --key-file ~/firefly/svc-account.key \\
-      --pkcs11-lib /usr/safenet/lunaclient/lib/libCryptoki2_64.so
+The script fills in the paths that depend on the run directory
+(server.rest.uds.socketPath and, in developer mode,
+bootstrap.selfSigned.trustRootDirectory) and replaces {hostname} in any
+string with this machine's hostname. It writes the result to the run
+directory as config.effective.yaml and starts Firefly with it.
 
 Files live in a private run directory (mode 0700, default
 $XDG_RUNTIME_DIR/firefly, else /tmp/firefly-<uid>):
-  rest.sock        the socket clients connect to
-  config.yaml      generated Firefly config
-  firefly.log      Firefly's output (kept after exit)
-  dev-root-ca.pem  developer mode only: the root CA to trust
+  rest.sock              the socket clients connect to
+  config.effective.yaml  the config Firefly actually runs with
+  firefly.log            Firefly's output (kept after exit)
+  dev-root-ca.pem        developer mode only: the root CA to trust
+
+Needs Python 3.9+ and PyYAML (RHEL 9: dnf install python3-pyyaml).
 """
 import argparse
+import copy
 import json
 import os
 import shutil
@@ -38,6 +44,15 @@ import time
 import uuid
 from pathlib import Path
 
+try:
+    import yaml
+except ImportError:  # pragma: no cover - message for the user
+    sys.exit("PyYAML is needed to read config.yaml. On RHEL 9: "
+             "sudo dnf install -y python3-pyyaml  (or: python3 -m pip install --user pyyaml)")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG = SCRIPT_DIR / "config.yaml"
+
 
 def default_run_dir():
     """Same default as firefly_client.py, so the client finds the socket."""
@@ -47,68 +62,109 @@ def default_run_dir():
     return Path(f"/tmp/firefly-{os.getuid()}")
 
 
+def load_config(path):
+    """Read a Firefly config file. Returns a dict, or raises ValueError."""
+    path = Path(path).expanduser()
+    try:
+        with open(path) as f:
+            data = yaml.safe_load(f)
+    except FileNotFoundError:
+        raise ValueError(f"config file not found: {path}") from None
+    except yaml.YAMLError as e:
+        raise ValueError(f"{path} is not valid YAML: {e}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} must contain a YAML mapping (key: value)")
+    return data
+
+
+def _fill_hostname(value, hostname):
+    if isinstance(value, str):
+        return value.replace("{hostname}", hostname)
+    if isinstance(value, dict):
+        return {k: _fill_hostname(v, hostname) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_fill_hostname(v, hostname) for v in value]
+    return value
+
+
 class FireflyServer:
-    def __init__(self, firefly_bin, run_dir, accept_terms=False, dev_mode=False,
-                 client_id=None, key_file=None, api_url="https://api.venafi.cloud",
-                 instance_name=None, pkcs11_lib=None,
-                 dev_policy_name="Dev Policy", dev_validity="P7D",
-                 disable_mlock=False, isolate_network=None, startup_timeout=90):
+    def __init__(self, firefly_bin, run_dir, config, config_dir=None,
+                 accept_terms=False, disable_mlock=False, isolate_network=None,
+                 startup_timeout=90):
+        """config: a dict from load_config(). config_dir: where relative
+        paths in it (privateKeyFile, clientLibraryPath) are resolved from."""
         if not accept_terms:
             raise ValueError("You must review and accept the Venafi/CyberArk Terms of Use "
                              "(--accept-terms); Firefly needs ACCEPT_TERMS=Y")
-        if dev_mode and (client_id or key_file or pkcs11_lib):
-            raise ValueError("--client-id, --key-file and --pkcs11-lib are for control "
-                             "plane mode, not --dev")
-        if not dev_mode:
+        config = _fill_hostname(copy.deepcopy(config), socket.gethostname())
+        config_dir = Path(config_dir or SCRIPT_DIR)
+        bootstrap = config.get("bootstrap") or {}
+        modes = [m for m in ("selfSigned", "vaas") if m in bootstrap]
+        if len(modes) != 1:
+            raise ValueError("the config's 'bootstrap' must contain exactly one of "
+                             "'selfSigned' (developer mode) or 'vaas' (control plane mode)")
+        self.dev_mode = modes[0] == "selfSigned"
+
+        def _resolve(p):
+            p = Path(p).expanduser()
+            return p if p.is_absolute() else (config_dir / p).resolve()
+
+        if self.dev_mode:
+            if not config.get("policies"):
+                raise ValueError("developer mode needs at least one entry under 'policies'")
+        else:
+            vaas = bootstrap["vaas"] or {}
+            auth = vaas.get("auth") or {}
+            client_id, key_file = auth.get("clientID"), auth.get("privateKeyFile")
             if not (client_id and key_file):
-                raise ValueError("control plane mode needs --client-id and --key-file "
-                                 "(or use --dev)")
+                raise ValueError("control plane mode needs bootstrap.vaas.auth.clientID "
+                                 "and bootstrap.vaas.auth.privateKeyFile in the config")
             try:
-                uuid.UUID(client_id)  # Firefly rejects non-UUID client IDs
+                uuid.UUID(str(client_id))  # Firefly rejects non-UUID client IDs
             except ValueError:
-                raise ValueError(f"--client-id must be a UUID, got {client_id!r}") from None
-            key_file = Path(key_file).expanduser().resolve()
+                raise ValueError(f"bootstrap.vaas.auth.clientID must be a UUID, "
+                                 f"got {client_id!r}") from None
+            key_file = _resolve(key_file)
             if not key_file.is_file():
                 raise ValueError(f"service account key not found: {key_file}")
-        if pkcs11_lib:
-            pkcs11_lib = Path(pkcs11_lib).expanduser().resolve()
-            if not pkcs11_lib.is_file():
-                raise ValueError(f"PKCS#11 library not found: {pkcs11_lib}")
+            auth["privateKeyFile"] = str(key_file)
+            lib = (vaas.get("pkcs11") or {}).get("clientLibraryPath")
+            if lib:
+                lib = _resolve(lib)
+                if not lib.is_file():
+                    raise ValueError(f"PKCS#11 library not found: {lib}")
+                vaas["pkcs11"]["clientLibraryPath"] = str(lib)
 
         # Firefly always binds its public (/chain) and readiness servers on
         # 0.0.0.0 and they can't be turned off (port 0 = random port). In a
         # private network namespace they're unreachable; the socket is a file,
         # so it still works. Control plane mode needs the network, so it can't.
         if isolate_network is None:
-            isolate_network = dev_mode
-        if isolate_network and not dev_mode:
-            raise ValueError("network isolation only works in --dev: control plane "
-                             "mode must reach the CyberArk API")
+            isolate_network = self.dev_mode
+        if isolate_network and not self.dev_mode:
+            raise ValueError("network isolation only works in developer mode: control "
+                             "plane mode must reach the CyberArk API")
         if isolate_network and not shutil.which("unshare"):
             raise RuntimeError("network isolation needs 'unshare' (util-linux)")
 
         self.firefly_bin = firefly_bin
         self.run_dir = Path(run_dir).expanduser()
-        self.dev_mode = dev_mode
-        self.client_id = client_id
-        self.key_file = key_file
-        self.api_url = api_url
-        # The control plane appends a suffix and uses the result as the CN
-        # of Firefly's CA certificate, so make it unique per host.
-        self.instance_name = instance_name or socket.gethostname()
-        self.pkcs11_lib = pkcs11_lib
-        self.dev_policy_name = dev_policy_name
-        self.dev_validity = dev_validity
+        self.config = config
         self.disable_mlock = disable_mlock
         self.isolate_network = isolate_network
         self.startup_timeout = startup_timeout
 
         self.socket_path = self.run_dir / "rest.sock"
-        self.config_path = self.run_dir / "config.yaml"
+        self.config_path = self.run_dir / "config.effective.yaml"
         self.log_path = self.run_dir / "firefly.log"
         self.trust_dir = self.run_dir / "trust"
         self.root_path = self.run_dir / "dev-root-ca.pem"
         self.proc = None
+
+    @property
+    def policy_names(self):
+        """Names of the local policies (developer mode); empty in control plane mode."""
+        return [p.get("name") for p in self.config.get("policies") or [] if p.get("name")]
 
     # ---- run directory ---------------------------------------------------
 
@@ -141,39 +197,14 @@ class FireflyServer:
     # ---- config and command ----------------------------------------------
 
     def build_config(self):
-        server = {"rest": {"uds": {"socketPath": str(self.socket_path)}}}
-        if not self.dev_mode:
-            vaas = {
-                "url": self.api_url,
-                "auth": {"clientID": self.client_id, "privateKeyFile": str(self.key_file)},
-                "csr": {"instanceNaming": self.instance_name},
-            }
-            if self.pkcs11_lib:
-                # HSM mode. Slot and PIN live in the control plane's Sub CA
-                # provider ("Require HSM"), not here. UNTESTED.
-                vaas["pkcs11"] = {"clientLibraryPath": str(self.pkcs11_lib)}
-            # No "signer" block: firefly-pkcs11 v1.5.2 rejects it with vaas
-            # ("cannot be set when bootstrap.vaas is set").
-            return {"bootstrap": {"vaas": vaas}, "server": server}
-
-        return {
-            "bootstrap": {"selfSigned": {
-                "csr": {"commonName": f"{self.instance_name} dev CA",
-                        "privateKey": {"algorithm": "ECDSA", "size": 256},
-                        "duration": "720h"},
-                "trustRootDirectory": str(self.trust_dir),
-            }},
-            "signer": {"inMemory": True},
-            "server": server,
-            "policies": [{
-                "name": self.dev_policy_name,
-                "keyUsages": ["digitalSignature", "keyEncipherment"],
-                "extendedKeyUsages": ["SERVER_AUTH", "CLIENT_AUTH"],
-                "keyAlgorithm": {"allowedValues": ["EC_P256", "RSA_2048"],
-                                 "defaultValue": "EC_P256"},
-                "validityPeriod": self.dev_validity,
-            }],
-        }
+        """The config file's contents, with the run-directory paths filled in."""
+        cfg = copy.deepcopy(self.config)
+        server = cfg.setdefault("server", {})
+        rest = server.setdefault("rest", {})
+        rest["uds"] = {"socketPath": str(self.socket_path)}
+        if self.dev_mode:
+            cfg["bootstrap"]["selfSigned"]["trustRootDirectory"] = str(self.trust_dir)
+        return cfg
 
     def command(self):
         cmd = [self.firefly_bin, "run", "-c", str(self.config_path),
@@ -193,7 +224,7 @@ class FireflyServer:
         self._prepare_run_dir()
         if self.dev_mode:
             self.trust_dir.mkdir(mode=0o700)
-        # JSON is valid YAML, so no PyYAML dependency.
+        # JSON is valid YAML; Firefly reads it as YAML.
         fd = os.open(self.config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
             json.dump(self.build_config(), f, indent=2)
@@ -275,63 +306,60 @@ class FireflyServer:
                     "(/etc/security/limits.d: '<user> - memlock unlimited'), run as "
                     "root, or pass --disable-mlock.")
         if "not allowed for pkcs11 supported firefly" in log:
-            return ("\nHint: this is the firefly-pkcs11 build, which can't run --dev. "
-                    "Use the standard firefly binary from the container image.")
+            return ("\nHint: this is the firefly-pkcs11 build, which can't run developer "
+                    "mode (bootstrap.selfSigned). Use the standard firefly binary.")
         if "cannot be set when bootstrap.vaas is set" in log:
             return "\nHint: remove the 'signer' block from the control plane config."
+        if "loading and validating private key" in log:
+            return ("\nHint: Firefly couldn't read the service account key "
+                    "(bootstrap.vaas.auth.privateKeyFile). It must be a PEM private key.")
         if "oauth/token/serviceaccount" in log:
             return ("\nHint: Firefly couldn't log in to the control plane. Check outbound "
-                    "HTTPS, --api-url for your region, and that --key-file matches the "
-                    "service account's registered public key.")
+                    "HTTPS, bootstrap.vaas.url for your region, and that privateKeyFile "
+                    "matches the service account's registered public key.")
+        if "error loading config" in log.lower() or "unknown field" in log.lower():
+            return f"\nHint: Firefly rejected the config. Check your config file."
         return ""
+
+
+def add_server_args(p):
+    """Options shared with firefly_issue.py."""
+    p.add_argument("--config", default=str(DEFAULT_CONFIG),
+                   help="Firefly config file (default: %(default)s)")
+    p.add_argument("--firefly-bin", default="firefly", help="path to the Firefly binary")
+    p.add_argument("--accept-terms", action="store_true",
+                   help="you have reviewed and accept the Venafi/CyberArk Terms of Use")
+    p.add_argument("--disable-mlock", action="store_true",
+                   help="don't lock memory (only if you can't raise memlock)")
+    p.add_argument("--no-isolate", action="store_true",
+                   help="developer mode: don't run Firefly in a private network namespace")
+
+
+def server_from_args(args, run_dir):
+    """Build a FireflyServer from parsed arguments. Raises ValueError/RuntimeError."""
+    cfg_path = Path(args.config).expanduser().resolve()
+    config = load_config(cfg_path)
+    return FireflyServer(args.firefly_bin, run_dir, config, config_dir=cfg_path.parent,
+                         accept_terms=args.accept_terms, disable_mlock=args.disable_mlock,
+                         isolate_network=False if args.no_isolate else None)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--firefly-bin", default="firefly", help="path to the Firefly binary")
-    p.add_argument("--accept-terms", action="store_true",
-                   help="you have reviewed and accept the Venafi/CyberArk Terms of Use")
+    add_server_args(p)
     p.add_argument("--run-dir", default=str(default_run_dir()),
                    help="private directory for the socket, config and log "
                         "(default: %(default)s)")
-    p.add_argument("--disable-mlock", action="store_true",
-                   help="don't lock memory (only if you can't raise memlock)")
-
-    dev = p.add_argument_group("developer mode")
-    dev.add_argument("--dev", action="store_true",
-                     help="self-signed CA, local policy, no account or network")
-    dev.add_argument("--policy", default="Dev Policy", help="dev policy name (default: %(default)s)")
-    dev.add_argument("--max-validity", default="P7D",
-                     help="dev policy's maximum validity, ISO 8601 (default: %(default)s)")
-    dev.add_argument("--no-isolate", action="store_true",
-                     help="don't run Firefly in a private network namespace")
-
-    cp = p.add_argument_group("control plane mode")
-    cp.add_argument("--client-id", help="service account client ID (UUID)")
-    cp.add_argument("--key-file", help="service account private key")
-    cp.add_argument("--api-url", default="https://api.venafi.cloud",
-                    help="regional API (default: %(default)s)")
-    cp.add_argument("--instance-name", default=socket.gethostname(),
-                    help="unique instance name (default: %(default)s)")
-    cp.add_argument("--pkcs11-lib",
-                    help="HSM PKCS#11 library; needs firefly-pkcs11 and a 'Require HSM' "
-                         "Sub CA provider (UNTESTED)")
     args = p.parse_args()
 
     try:
-        server = FireflyServer(
-            args.firefly_bin, args.run_dir, accept_terms=args.accept_terms,
-            dev_mode=args.dev, client_id=args.client_id, key_file=args.key_file,
-            api_url=args.api_url, instance_name=args.instance_name,
-            pkcs11_lib=args.pkcs11_lib, dev_policy_name=args.policy,
-            dev_validity=args.max_validity, disable_mlock=args.disable_mlock,
-            isolate_network=(args.dev and not args.no_isolate),
-        )
+        server = server_from_args(args, args.run_dir)
     except (ValueError, RuntimeError) as e:
         p.error(str(e))
 
-    print(f"Starting Firefly ({'developer' if args.dev else 'control plane'} mode)...",
+    mode = "developer" if server.dev_mode else "control plane"
+    print(f"Starting Firefly ({mode} mode, config {Path(args.config).expanduser()})...",
           file=sys.stderr)
     try:
         server.start()
@@ -346,13 +374,14 @@ def main():
         f"  socket:  {server.socket_path}",
         f"  log:     {server.log_path}",
     ]
-    if args.dev:
-        lines += [f"  policy:  {args.policy} (max validity {args.max_validity})",
+    if server.dev_mode:
+        lines += [f"  policy:  {', '.join(server.policy_names)}",
                   f"  root CA: {server.root_path}"]
+    first = (server.policy_names or ["<your policy>"])[0]
+    policy_arg = "" if first == "Dev Policy" else f' --policy "{first}"'
     lines += ["",
               "Request a certificate from another terminal:",
-              f"  python3 firefly_client.py --cn test.example.com"
-              + ("" if args.dev else " --policy \"<your policy>\""),
+              f"  python3 firefly_client.py --cn test.example.com{policy_arg}",
               "",
               "Press Ctrl-C to stop."]
     print("\n".join(lines), flush=True)

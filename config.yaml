@@ -1,0 +1,41 @@
+# Firefly configuration, read by firefly_serve.py and firefly_issue.py.
+#
+# This is the developer-mode config: a self-signed CA and local policies,
+# with no account and no network. For real certificates from CyberArk
+# Certificate Manager SaaS, see config.controlplane.example.yaml.
+#
+# The scripts fill in two settings for you, so leave them out:
+#   server.rest.uds.socketPath            -> <run dir>/rest.sock
+#   bootstrap.selfSigned.trustRootDirectory -> <run dir>/trust
+# and replace {hostname} anywhere below with this machine's hostname.
+# The result is written to <run dir>/config.effective.yaml while Firefly runs.
+
+bootstrap:
+  selfSigned:
+    csr:
+      commonName: "{hostname} dev CA"   # CN of Firefly's issuing CA
+      privateKey:
+        algorithm: ECDSA
+        size: 256
+      duration: 720h                    # lifetime of the dev CA (30 days)
+
+# Keep the CA's private key in memory only.
+signer:
+  inMemory: true
+
+# Certificates can only be issued under a policy listed here. Clients pass the
+# name with --policy (firefly_client.py and firefly_issue.py default to "Dev Policy").
+policies:
+  - name: Dev Policy
+    keyUsages:
+      - digitalSignature
+      - keyEncipherment
+    extendedKeyUsages:
+      - SERVER_AUTH
+      - CLIENT_AUTH
+    keyAlgorithm:
+      allowedValues:     # what --key-type may be
+        - EC_P256
+        - RSA_2048
+      defaultValue: EC_P256
+    validityPeriod: P7D  # maximum validity; longer requests are capped to this

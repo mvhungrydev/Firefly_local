@@ -1,12 +1,12 @@
 # Firefly on RHEL: serve, client, and one-shot issue
 
-Three scripts for running CyberArk Workload Identity Manager (formerly Venafi Firefly) on RHEL 9 and requesting certificates from it over a private Unix domain socket. There's no systemd unit, no service user, and no container.
+Three scripts for running CyberArk Workload Identity Manager (formerly Venafi Firefly) on RHEL 9 and requesting certificates from it over a private Unix domain socket. Firefly's settings live in an editable `config.yaml`. There's no systemd unit, no service user, and no container.
 
 | Script | What it does | Needs |
 |---|---|---|
-| `firefly_serve.py` | Starts Firefly in the foreground, listening only on a Unix socket, until you press Ctrl-C or send SIGTERM | Python 3.9+, standard library only |
-| `firefly_client.py` | Requests certificates from the running Firefly and writes `<cn>.crt` and `<cn>.key` | `pip install httpx cryptography` |
-| `firefly_issue.py` | **One shot:** starts Firefly, issues the certificates you list, then stops Firefly. Nothing is left running, so it's the easiest choice over SSH | `pip install httpx cryptography`, plus the two scripts above in the same directory |
+| `firefly_serve.py` | Starts Firefly with `config.yaml` in the foreground, listening only on a Unix socket, until you press Ctrl-C or send SIGTERM | Python 3.9+, PyYAML |
+| `firefly_client.py` | Requests certificates from the running Firefly and writes `<cn>.crt` and `<cn>.key` | `httpx`, `cryptography` |
+| `firefly_issue.py` | **One shot:** starts Firefly with `config.yaml`, issues the certificates you list, then stops Firefly. Nothing is left running, so it's the easiest choice over SSH | PyYAML, `httpx`, `cryptography`, plus the two scripts above in the same directory |
 
 **Which to use:** to get certificates and be done, use `firefly_issue.py`. To keep Firefly running and request certificates over time (by hand, with curl, or from your own code), use `firefly_serve.py` plus `firefly_client.py`.
 
@@ -15,6 +15,8 @@ Three scripts for running CyberArk Workload Identity Manager (formerly Venafi Fi
 | File | |
 |---|---|
 | `firefly` | Firefly **v1.10.6** standard build, Linux x86-64, statically linked. Copied from `/ko-app/firefly` in `registry.venafi.cloud/public/venafi-images/firefly:v1.10.6`. SHA-256 `0df6d6b511de64c08a347b50240d46f3e2b2a0b18944cfbee7e32e3a0e117a91` |
+| `config.yaml` | **Firefly's configuration**, read by `firefly_serve.py` and `firefly_issue.py`. Ships as developer mode (self-signed CA, one policy). Edit it to change policies, key types, validity and the CA. See [config.yaml](#configyaml) |
+| `config.controlplane.example.yaml` | Template for control plane mode (CyberArk Certificate Manager SaaS). Copy, fill in, and pass with `--config` |
 | `firefly_serve.py` | Server script |
 | `firefly_client.py` | Client script |
 | `firefly_issue.py` | One-shot script: start, issue, stop |
@@ -22,11 +24,12 @@ Three scripts for running CyberArk Workload Identity Manager (formerly Venafi Fi
 
 Unzip everything into one directory and run the commands below from there. The bundled binary is used as `./firefly`. If unzip didn't keep the executable bit, run `chmod +x firefly firefly_serve.py firefly_client.py firefly_issue.py`. Using the bundled binary means you also accept the Venafi/CyberArk Terms of Use (see `--accept-terms`).
 
-Keep all three scripts in the same directory: `firefly_issue.py` imports the other two, and so does your own code if you `import firefly_client`. Tested with Firefly **v1.10.6** (standard build) on Python 3.9 and 3.13, with `cryptography` 36.0.1 through 51.
+Keep the scripts and `config.yaml` in the same directory: the scripts read `config.yaml` from their own directory by default, `firefly_issue.py` imports the other two scripts, and so does your own code if you `import firefly_client`. Tested with Firefly **v1.10.6** (standard build) on Python 3.9 (with RHEL 9's PyYAML 5.4.1 and `cryptography` 36.0.1) and Python 3.13 (`cryptography` 50).
 
 - [Quick start](#quick-start)
 - [Requirements](#requirements)
 - [Getting the Firefly binary](#getting-the-firefly-binary)
+- [config.yaml](#configyaml)
 - [firefly_serve.py](#firefly_servepy)
 - [firefly_client.py](#firefly_clientpy)
 - [firefly_issue.py (one shot)](#firefly_issuepy-one-shot)
@@ -40,23 +43,23 @@ Keep all three scripts in the same directory: `firefly_issue.py` imports the oth
 
 ## Quick start
 
-Developer mode needs no account and no network.
+The shipped `config.yaml` is developer mode, which needs no account and no network.
 
 ### Option A: one command (`firefly_issue.py`)
 
 Starts Firefly, issues the certificates, stops Firefly, and gives you your prompt back after a few seconds. Over SSH this is all you need.
 
 ```bash
-python3 firefly_issue.py --dev --accept-terms --disable-mlock --firefly-bin ./firefly \
+python3 firefly_issue.py --accept-terms --disable-mlock --firefly-bin ./firefly \
   --out certs --cn test.example.com --cn "api.example.com,api.internal"
 ```
 
 ```
---- ./firefly_issue.py --dev --accept-terms --disable-mlock --firefly-bin ./firefly --out certs --cn test.example.com --cn api.example.com,api.internal
-Starting Firefly (developer mode)...
-Issuing 2 certificate(s) into /home/you/certs:
-  ok    test.example.com  SANs: test.example.com  until 2026-12-06 21:52 UTC  (key mode)
-  ok    api.example.com  SANs: api.example.com, api.internal  until 2026-12-06 21:52 UTC  (key mode)
+--- ./firefly_issue.py --accept-terms --disable-mlock --firefly-bin ./firefly --out certs --cn test.example.com --cn api.example.com,api.internal
+Starting Firefly (developer mode, config /home/you/firefly/config.yaml)...
+Issuing 2 certificate(s) under policy "Dev Policy" into /home/you/firefly/certs:
+  ok    test.example.com  SANs: test.example.com  until 2026-12-06 22:40 UTC  (key mode)
+  ok    api.example.com  SANs: api.example.com, api.internal  until 2026-12-06 22:40 UTC  (key mode)
 Stopping Firefly...
 Done. Firefly stopped. Logs: /home/you/firefly
 ```
@@ -76,16 +79,15 @@ See [firefly_issue.py](#firefly_issuepy-one-shot) for all options and where the 
 **Terminal 1: start Firefly**
 
 ```bash
-python3 firefly_serve.py --dev --accept-terms --disable-mlock \
-  --firefly-bin ./firefly
+python3 firefly_serve.py --accept-terms --disable-mlock --firefly-bin ./firefly
 ```
 
 ```
-Starting Firefly (developer mode)...
+Starting Firefly (developer mode, config /home/you/firefly/config.yaml)...
 Firefly is ready.
   socket:  /run/user/1000/firefly/rest.sock
   log:     /run/user/1000/firefly/firefly.log
-  policy:  Dev Policy (max validity P7D)
+  policy:  Dev Policy
   root CA: /run/user/1000/firefly/dev-root-ca.pem
 
 Request a certificate from another terminal:
@@ -116,7 +118,7 @@ openssl verify -CAfile /run/user/$(id -u)/firefly/dev-root-ca.pem \
   -untrusted test.example.com.crt test.example.com.crt
 ```
 
-Press **Ctrl-C** in terminal 1 to stop Firefly. The socket, config and root CA are removed; `firefly.log` is kept.
+Press **Ctrl-C** in terminal 1 to stop Firefly. The socket, effective config and root CA are removed; `firefly.log` is kept. Your `config.yaml` is never changed.
 
 The client finds the socket automatically when both scripts run as the same user. `--disable-mlock` is only needed when a non-root user hasn't raised the `memlock` limit (see [Troubleshooting](#firefly-exits-failed-to-mlock)).
 
@@ -126,14 +128,19 @@ The client finds the socket automatically when both scripts run as the same user
 
 - RHEL 9, or another Linux with `util-linux` (`unshare`) and Python 3.9+. RHEL 9's system `python3` is 3.9, which is fine.
 - The standard `firefly` binary: **included in this package** (see [Getting the Firefly binary](#getting-the-firefly-binary))
-- For the client, install `httpx` and `cryptography`. On RHEL 9:
+- Python packages. On RHEL 9:
 
   ```bash
-  sudo dnf install -y python3-pip python3-cryptography   # RHEL's cryptography package works
+  sudo dnf install -y python3-pyyaml python3-pip python3-cryptography   # RHEL's packages work
   python3 -m pip install --user httpx
   ```
 
-  The client works with `cryptography` 36.0.1 (tested; this is the version range RHEL 9 ships) and with current releases. The server needs no extra packages.
+  | Package | Needed by |
+  |---|---|
+  | PyYAML (`python3-pyyaml`, often already installed) | `firefly_serve.py`, `firefly_issue.py`: to read `config.yaml` |
+  | `httpx`, `cryptography` | `firefly_client.py`, `firefly_issue.py` |
+
+  Tested with RHEL 9's versions (PyYAML 5.4.1, `cryptography` 36.0.1) and with current releases. Without PyYAML, the scripts stop with the `dnf` command to fix it.
 - For developer mode's network isolation as a normal user, unprivileged user namespaces must be enabled. They are by default on RHEL 9. Check that this prints a number greater than 0:
 
   ```bash
@@ -141,7 +148,7 @@ The client finds the socket automatically when both scripts run as the same user
   ```
 
   If it's 0, use `--no-isolate`, or run as root.
-- You must review and accept the Venafi/CyberArk Terms of Use. `firefly_serve.py` sets `ACCEPT_TERMS=Y` only when you pass `--accept-terms`.
+- You must review and accept the Venafi/CyberArk Terms of Use. The scripts set `ACCEPT_TERMS=Y` only when you pass `--accept-terms`.
 
 ---
 
@@ -185,21 +192,91 @@ It's a statically linked Go binary with no library dependencies.
 
 ---
 
+## config.yaml
+
+`config.yaml` is Firefly's own configuration file, in Firefly's own format. `firefly_serve.py` and `firefly_issue.py` read it from **their own directory** by default, whatever directory you run them from. Use `--config FILE` for a different file.
+
+### Which mode
+
+The `bootstrap` section decides the mode. It must contain exactly one of these:
+
+| `bootstrap` contains | Mode | Shipped as |
+|---|---|---|
+| `selfSigned` | **Developer:** self-signed CA and the local policies listed under `policies`. No account, no network | `config.yaml` |
+| `vaas` | **Control plane:** CA and policies come from your CyberArk Certificate Manager SaaS tenant | `config.controlplane.example.yaml` (see [Control plane mode](#control-plane-mode)) |
+
+### The shipped developer config
+
+```yaml
+bootstrap:
+  selfSigned:
+    csr:
+      commonName: "{hostname} dev CA"   # CN of Firefly's issuing CA
+      privateKey:
+        algorithm: ECDSA
+        size: 256
+      duration: 720h                    # lifetime of the dev CA (30 days)
+
+signer:
+  inMemory: true
+
+policies:
+  - name: Dev Policy
+    keyUsages: [digitalSignature, keyEncipherment]
+    extendedKeyUsages: [SERVER_AUTH, CLIENT_AUTH]
+    keyAlgorithm:
+      allowedValues: [EC_P256, RSA_2048]   # what --key-type may be
+      defaultValue: EC_P256
+    validityPeriod: P7D                     # maximum validity; longer requests are capped
+```
+
+(The file itself has these lists one item per line, with comments.)
+
+### What the scripts fill in
+
+Leave these out of your file. The scripts add them, because they depend on the user and the run directory:
+
+| Setting | Filled in with |
+|---|---|
+| `server.rest.uds.socketPath` | `<run dir>/rest.sock` |
+| `bootstrap.selfSigned.trustRootDirectory` | `<run dir>/trust` (developer mode) |
+| `{hostname}` anywhere in a value | This machine's hostname |
+| Relative `privateKeyFile` / `clientLibraryPath` | Resolved from the config file's directory; `~` works too |
+
+The result is written to the run directory as **`config.effective.yaml`** (mode `0600`) and Firefly runs with that. It's deleted when Firefly stops. Your `config.yaml` is only ever read, never changed. To see exactly what Firefly is running with, while `firefly_serve.py` is up:
+
+```bash
+cat /run/user/$(id -u)/firefly/config.effective.yaml
+```
+
+### Common edits
+
+- **Rename the policy:** change `name:`. Clients then pass it with `--policy "<name>"`. `firefly_issue.py` uses the first policy in the file automatically.
+- **Change the maximum validity:** change `validityPeriod:` (ISO 8601, e.g. `P1D`, `P30D`).
+- **Allow another key type:** add it under `allowedValues:`, e.g. `EC_P384`.
+- **More than one policy:** add another `- name: ...` entry under `policies:`.
+- **Keep several configs:** copy the file (e.g. `web.yaml`) and pass `--config web.yaml`.
+
+The scripts check that the file is valid YAML, that `bootstrap` has exactly one mode, that developer mode has at least one policy, and the control plane basics (UUID client ID, key file and PKCS#11 library exist). Everything else is checked by Firefly itself when it starts; if it rejects the file, the script shows the end of `firefly.log`.
+
+---
+
 ## firefly_serve.py
 
 ### What it does
 
-1. Creates a private **run directory** with mode `0700`. The default is `$XDG_RUNTIME_DIR/firefly` (`/run/user/<uid>/firefly` on RHEL when you're logged in), or `/tmp/firefly-<uid>` otherwise. If the directory exists with looser permissions, it's tightened to `0700`. If another user owns it, the script refuses to run.
-2. Refuses to start if a Firefly is already listening on that socket, and removes a stale socket left by a crash.
-3. Writes `config.yaml` (mode `0600`) and starts `firefly run -c config.yaml --metrics-port 0`.
-4. Waits until the socket accepts connections, then prints where everything is.
-5. Runs in the foreground until **Ctrl-C** or **SIGTERM**. Then it stops Firefly (SIGTERM, then SIGKILL after 10 seconds) and removes the socket, config and root CA, keeping `firefly.log`.
-6. If Firefly dies unexpectedly, it prints the last lines of the log with a hint, and exits with code 1.
+1. Reads `config.yaml` (or `--config`) and checks it, as described in [config.yaml](#configyaml).
+2. Creates a private **run directory** with mode `0700`. The default is `$XDG_RUNTIME_DIR/firefly` (`/run/user/<uid>/firefly` on RHEL when you're logged in), or `/tmp/firefly-<uid>` otherwise. If the directory exists with looser permissions, it's tightened to `0700`. If another user owns it, the script refuses to run.
+3. Refuses to start if a Firefly is already listening on that socket, and removes a stale socket left by a crash.
+4. Writes `config.effective.yaml` (mode `0600`) and starts `firefly run -c config.effective.yaml --metrics-port 0`.
+5. Waits until the socket accepts connections, then prints where everything is.
+6. Runs in the foreground until **Ctrl-C** or **SIGTERM**. Then it stops Firefly (SIGTERM, then SIGKILL after 10 seconds) and removes the socket, effective config and root CA, keeping `firefly.log`.
+7. If Firefly dies unexpectedly, it prints the last lines of the log with a hint, and exits with code 1.
 
 | File in the run directory | Contents |
 |---|---|
 | `rest.sock` | The socket clients connect to |
-| `config.yaml` | Generated Firefly config (JSON, which is valid YAML) |
+| `config.effective.yaml` | Your config plus the filled-in paths: what Firefly actually runs with. Removed on stop |
 | `firefly.log` | Firefly's output. Kept after exit |
 | `dev-root-ca.pem` | Developer mode only: the root CA to trust |
 
@@ -213,35 +290,30 @@ The script holds the terminal while it runs. Use one of these:
 # tmux (recommended): detach and log out; Firefly keeps running
 sudo dnf install -y tmux           # if needed
 tmux new -s firefly
-python3 firefly_serve.py --dev --accept-terms --disable-mlock --firefly-bin ./firefly
+python3 firefly_serve.py --accept-terms --disable-mlock --firefly-bin ./firefly
 # detach: Ctrl-b then d     reattach: tmux attach -t firefly     stop: Ctrl-C inside tmux
 
 # nohup: fire and forget
-nohup python3 firefly_serve.py --dev --accept-terms --disable-mlock --firefly-bin ./firefly > serve.out 2>&1 &
+nohup python3 firefly_serve.py --accept-terms --disable-mlock --firefly-bin ./firefly > serve.out 2>&1 &
 pkill -TERM -f firefly_serve.py    # stop it later; cleans up the same as Ctrl-C
 ```
 
-**Don't leave it in the foreground of an SSH session that might drop.** The script handles SIGINT and SIGTERM but not SIGHUP, which is what a dropped session sends. In testing, a SIGHUP killed the script without cleanup: `rest.sock`, `config.yaml` and `dev-root-ca.pem` were left in the run directory. Firefly runs in its own session, so it can keep running unmanaged. If that happens, run `pkill -f "firefly run"` before starting again. Run the client as the same user who started the server, so it finds `/run/user/<uid>/firefly/rest.sock`; otherwise pass `--socket`.
+**Don't leave it in the foreground of an SSH session that might drop.** The script handles SIGINT and SIGTERM but not SIGHUP, which is what a dropped session sends. In testing, a SIGHUP killed the script without cleanup: the socket, effective config and `dev-root-ca.pem` were left in the run directory. Firefly runs in its own session, so it can keep running unmanaged. If that happens, run `pkill -f "firefly run"` before starting again. Run the client as the same user who started the server, so it finds `/run/user/<uid>/firefly/rest.sock`; otherwise pass `--socket`.
 
 If you only need certificates and not a running server, `firefly_issue.py` avoids all of this.
 
 ### Options
 
-| Option | Mode | Meaning |
-|---|---|---|
-| `--firefly-bin PATH` | both | Firefly binary (default: `firefly` on `PATH`). Use `./firefly` for the bundled one |
-| `--accept-terms` | both | **Required.** Accept the Terms of Use |
-| `--run-dir DIR` | both | Run directory (default above). Pass the same path to the client as `--socket DIR/rest.sock` |
-| `--disable-mlock` | both | Don't lock memory. Use only if you can't raise `memlock` |
-| `--dev` | dev | Developer mode: self-signed CA, local policy |
-| `--policy NAME` | dev | Name of the local policy (default `Dev Policy`) |
-| `--max-validity DUR` | dev | The policy's maximum validity, ISO 8601 (default `P7D`) |
-| `--no-isolate` | dev | Don't use a private network namespace (see below) |
-| `--client-id UUID` | control plane | Service account client ID |
-| `--key-file PATH` | control plane | Service account private key |
-| `--api-url URL` | control plane | Regional API (default `https://api.venafi.cloud`) |
-| `--instance-name NAME` | control plane | Unique instance name (default: hostname) |
-| `--pkcs11-lib PATH` | control plane + HSM | HSM PKCS#11 library. **Untested**; see [HSM](#using-an-hsm-luna-with-firefly-pkcs11) |
+Firefly's settings (mode, CA, policies, service account, HSM) are in the config file, not on the command line.
+
+| Option | Meaning |
+|---|---|
+| `--config FILE` | Firefly config file (default: `config.yaml` in the script's directory) |
+| `--firefly-bin PATH` | Firefly binary (default: `firefly` on `PATH`). Use `./firefly` for the bundled one |
+| `--accept-terms` | **Required.** Accept the Terms of Use |
+| `--run-dir DIR` | Run directory (default above). Pass the same path to the client as `--socket DIR/rest.sock` |
+| `--disable-mlock` | Don't lock memory. Use only if you can't raise `memlock` |
+| `--no-isolate` | Developer mode: don't use a private network namespace (see below) |
 
 ### Behavior to know about
 
@@ -249,12 +321,14 @@ All observed with the real v1.10.6 and v1.13.0 binaries:
 
 - **Firefly always opens TCP ports 8008 and 8080 on `0.0.0.0`.** These are the public `/chain` server and the readiness probe, and they can't be turned off; port `0` just picks a random port. In developer mode the script runs Firefly under `unshare --net`, so no host process can reach them, while the Unix socket still works because it's a file. Control plane mode can't do this because Firefly has to reach the API, so keep those ports blocked with firewalld. The metrics port (9402) is always turned off.
 - **The chain is leaf plus issuing CA, with no root.** In developer mode, trust `dev-root-ca.pem`.
-- **Validity is capped, not rejected.** Requests longer than the policy's maximum get the maximum.
+- **Validity is capped, not rejected.** Requests longer than the policy's `validityPeriod` get the maximum.
 - **Firefly locks its memory** with `mlockall()` and exits if it can't. See [Troubleshooting](#firefly-exits-failed-to-mlock).
 
 ---
 
 ## firefly_client.py
+
+The client doesn't read `config.yaml`. It only needs the socket and a policy name that exists in the config Firefly is running with.
 
 ### Examples
 
@@ -274,7 +348,7 @@ python3 firefly_client.py --cn test.example.com --mode csr
 # RSA instead of EC
 python3 firefly_client.py --cn legacy.example.com --key-type RSA_2048
 
-# Control plane: use a policy name from your CyberArk configuration
+# A policy you renamed or added in config.yaml, or one from your CyberArk configuration
 python3 firefly_client.py --cn app1.example.com --policy "My Policy"
 
 # Run dir in a non-default place, or Firefly started by a script
@@ -288,9 +362,9 @@ export FIREFLY_SOCKET=/srv/firefly/rest.sock    # same thing via environment
 |---|---|---|
 | `--cn NAME` | required | Common name |
 | `--dns NAME` | the CN | DNS SAN. Repeat for more |
-| `--policy NAME` | `Dev Policy` | Policy to issue under |
+| `--policy NAME` | `Dev Policy` | Policy to issue under. Must match a policy name in the config Firefly runs with |
 | `--validity DUR` | `P1D` | ISO 8601 duration: `PT1H`, `PT12H`, `P1D`, `P7D` |
-| `--key-type TYPE` | `EC_P256` | `EC_P256`, `EC_P384`, `RSA_2048`, … The policy must allow it |
+| `--key-type TYPE` | `EC_P256` | `EC_P256`, `EC_P384`, `RSA_2048`, … The policy's `allowedValues` must include it |
 | `--mode key\|csr` | `key` | `key`: Firefly generates the key. `csr`: the key is generated locally and never sent |
 | `--out DIR` | current directory | Where to write `<cn>.crt` and `<cn>.key`. The key is created with mode `0600` |
 | `--socket PATH` | auto | `$FIREFLY_SOCKET`, else `$XDG_RUNTIME_DIR/firefly/rest.sock`, else `/tmp/firefly-<uid>/rest.sock` |
@@ -342,15 +416,16 @@ Failures raise `httpx.HTTPStatusError`. `e.response.text` has Firefly's reason.
 
 ## firefly_issue.py (one shot)
 
-Starts Firefly, issues every certificate you list, and stops Firefly, all in one command. It imports `firefly_serve.py` and `firefly_client.py`, so keep all three in one directory.
+Starts Firefly with `config.yaml`, issues every certificate you list, and stops Firefly, all in one command. It imports `firefly_serve.py` and `firefly_client.py`, so keep all three, and `config.yaml`, in one directory.
 
 ### What it does
 
-1. Creates a private temporary run directory (`/tmp/firefly-issue-XXXX`, mode `0700`), so it never clashes with a `firefly_serve.py` that's already running.
-2. Starts Firefly exactly as `firefly_serve.py` would, with the same config, network isolation in developer mode, and checks.
-3. Issues each `--cn` in turn. A refused request is reported, and the rest are still issued.
-4. **Always** stops Firefly and deletes the temporary directory, whether it succeeded, a request failed, or it was stopped by Ctrl-C, SIGTERM or **SIGHUP** (a dropped SSH session). Tested: a SIGHUP during startup left nothing running and no temporary files.
-5. Exits with code `0` if every certificate was issued, `1` otherwise.
+1. Reads and checks the config exactly as `firefly_serve.py` does (`config.yaml` next to the script, or `--config`).
+2. Creates a private temporary run directory (`/tmp/firefly-issue-XXXX`, mode `0700`), so it never clashes with a `firefly_serve.py` that's already running.
+3. Starts Firefly exactly as `firefly_serve.py` would, with network isolation in developer mode.
+4. Issues each `--cn` in turn under `--policy`, or by default the first policy in the config. A refused request is reported, and the rest are still issued.
+5. **Always** stops Firefly and deletes the temporary directory (including `config.effective.yaml`), whether it succeeded, a request failed, or it was stopped by Ctrl-C, SIGTERM or **SIGHUP** (a dropped SSH session). Tested: a SIGHUP during startup left nothing running and no temporary files.
+6. Exits with code `0` if every certificate was issued, `1` if any failed or Firefly couldn't start, `130` if it was interrupted, and `2` for a bad config or bad options.
 
 ### Output and logs
 
@@ -367,9 +442,9 @@ The logs go next to the script no matter which directory you run it from. If tha
 Example `firefly_issue.log`:
 
 ```
-2026-12-05 15:57:45  --- /home/you/firefly/firefly_issue.py --dev --accept-terms ... --cn a.example.com --cn b.example.com
-2026-12-05 15:57:45  Starting Firefly (developer mode)...
-2026-12-05 15:57:45  Issuing 2 certificate(s) into /home/you/certs:
+2026-12-05 15:57:45  --- /home/you/firefly/firefly_issue.py --accept-terms ... --cn a.example.com --cn b.example.com
+2026-12-05 15:57:45  Starting Firefly (developer mode, config /home/you/firefly/config.yaml)...
+2026-12-05 15:57:45  Issuing 2 certificate(s) under policy "Dev Policy" into /home/you/certs:
 2026-12-05 15:57:45    ok    a.example.com  SANs: a.example.com  until 2026-12-06 21:57 UTC  (key mode)
 2026-12-05 15:57:45    ok    b.example.com  SANs: b.example.com  until 2026-12-06 21:57 UTC  (key mode)
 2026-12-05 15:57:45  Stopping Firefly...
@@ -379,18 +454,21 @@ Example `firefly_issue.log`:
 ### Examples
 
 ```bash
-# Two certs, one with extra SANs (first name is the CN)
-python3 firefly_issue.py --dev --accept-terms --disable-mlock --firefly-bin ./firefly \
+# Two certs, one with extra SANs (first name is the CN), using config.yaml
+python3 firefly_issue.py --accept-terms --disable-mlock --firefly-bin ./firefly \
   --out certs --cn test.example.com --cn "api.example.com,api.internal"
 
 # Keep keys local (CSR mode), RSA, 12 hours
-python3 firefly_issue.py --dev --accept-terms --disable-mlock --firefly-bin ./firefly \
+python3 firefly_issue.py --accept-terms --disable-mlock --firefly-bin ./firefly \
   --out certs --mode csr --key-type RSA_2048 --validity PT12H --cn csr.example.com
 
-# Control plane
+# Your own config file (its first policy is used)
+python3 firefly_issue.py --accept-terms --disable-mlock --firefly-bin ./firefly \
+  --config web.yaml --out certs --cn www.example.com
+
+# Control plane: --policy is required (a policy from your CyberArk configuration)
 python3 firefly_issue.py --accept-terms --firefly-bin ./firefly \
-  --client-id <uuid> --key-file ~/firefly/svc-account.key \
-  --policy "My Policy" --out certs --cn app1.example.com
+  --config config.controlplane.yaml --policy "My Policy" --out certs --cn app1.example.com
 
 # Logs somewhere else
 python3 firefly_issue.py ... --log-dir ~/firefly-logs
@@ -405,12 +483,41 @@ Certificate options:
 | `--cn NAME[,SAN...]` | required | Certificate to issue. Repeat for more. Extra comma-separated names become DNS SANs; with none, the SAN is the CN |
 | `--out DIR` | current directory | Where to write certificates, keys and `dev-root-ca.pem` |
 | `--log-dir DIR` | the script's directory | Where to write `firefly.log` and `firefly_issue.log` |
-| `--policy NAME` | `Dev Policy` | Policy to issue under. In developer mode this also names the local policy, so they always match |
-| `--validity DUR` | `P1D` | ISO 8601 duration |
-| `--key-type TYPE` | `EC_P256` | The policy must allow it. The developer policy allows `EC_P256` and `RSA_2048` |
+| `--policy NAME` | the first policy in the config | Policy to issue under. **Required** in control plane mode |
+| `--validity DUR` | `P1D` | ISO 8601 duration. Capped to the policy's `validityPeriod` |
+| `--key-type TYPE` | `EC_P256` | Must be in the policy's `allowedValues` |
 | `--mode key\|csr` | `key` | `key`: Firefly generates the key. `csr`: generated locally and never sent |
 
-Firefly options, the same as [`firefly_serve.py`](#options): `--firefly-bin`, `--accept-terms` (required), `--disable-mlock`, `--dev`, `--max-validity`, `--no-isolate`, `--client-id`, `--key-file`, `--api-url`, `--instance-name`, `--pkcs11-lib`. There's no `--run-dir`, because it always uses a temporary directory.
+Firefly options, the same as [`firefly_serve.py`](#options): `--config`, `--firefly-bin`, `--accept-terms` (required), `--disable-mlock`, `--no-isolate`. There's no `--run-dir`, because it always uses a temporary directory.
+
+---
+
+## Smoke test
+
+Run these as a normal (non-root) user on RHEL 9 to confirm everything works. Every step and result below was observed in testing with the v1.10.6 binary.
+
+| # | Command | Expected result |
+|---|---|---|
+| 1 | `sha256sum firefly && ./firefly version` | SHA-256 `0df6d6b5…0e117a91`, and `GitVersion:"v1.10.6"` |
+| 2 | `python3 firefly_serve.py --accept-terms --disable-mlock --firefly-bin ./firefly` (leave running) | Prints `Starting Firefly (developer mode, config …/config.yaml)`, `Firefly is ready.`, the socket path and `policy:  Dev Policy` |
+| 3 | `ls -la /run/user/$(id -u)/firefly/` | Directory mode `drwx------`. Contains `rest.sock`, `config.effective.yaml` (mode `0600`), `firefly.log`, `dev-root-ca.pem`, `trust/` |
+| 4 | `python3 firefly_client.py --cn test.example.com` | Prints the subject, issuer `CN=<hostname> dev CA`, SANs and validity. Writes `test.example.com.crt` and `test.example.com.key` (mode `0600`) |
+| 5 | `openssl verify -CAfile /run/user/$(id -u)/firefly/dev-root-ca.pem -untrusted test.example.com.crt test.example.com.crt` | `test.example.com.crt: OK` |
+| 6 | `python3 firefly_client.py --cn api.example.com --dns api.example.com --dns api.internal --mode csr --key-type RSA_2048 --validity PT12H` | SANs `api.example.com, api.internal`, valid 12 hours |
+| 7 | `python3 firefly_client.py --cn x.example.com --policy Nope` | Exit code 1, `Firefly refused the request (403): ... policy not found` |
+| 8 | Run step 2 again in a third terminal | `Firefly is already running on .../rest.sock` |
+| 9 | `ss -ltnp \| grep firefly` | No output: no TCP ports visible on the host in developer mode |
+| 10 | Ctrl-C in the server terminal | `Stopping Firefly...`. Only `firefly.log` is left in the run directory, and `pgrep -f "firefly run"` finds nothing. `config.yaml` is unchanged |
+| 11 | Step 2 without `--disable-mlock`, with the default `memlock` limit | Exits with `Hint: Firefly couldn't lock its memory...` |
+| 12 | From another directory: `python3 ~/firefly/firefly_issue.py --accept-terms --disable-mlock --firefly-bin ~/firefly/firefly --out certs --cn a.example.com --cn "b.example.com,b.internal"` | `under policy "Dev Policy"`, two `ok` lines, `Done. Firefly stopped.`, exit code 0. `certs/` holds both `.crt`/`.key` pairs and `dev-root-ca.pem`. `~/firefly/` holds `firefly.log` and `firefly_issue.log` |
+| 13 | `openssl verify -CAfile certs/dev-root-ca.pem -untrusted certs/a.example.com.crt certs/a.example.com.crt` | `certs/a.example.com.crt: OK` |
+| 14 | Step 12 with `--key-type EC_P384` | `FAIL ... public key algorithm ECDSA (384) is not allowed`, exit code 1, Firefly still stopped |
+| 15 | After 12–14: `pgrep -f "firefly run"; ls -d /tmp/firefly-issue-*` | Nothing found: no process, no temporary directory |
+| 16 | `python3 firefly_issue.py --accept-terms --cn x --log-dir /usr/local` | `can't write logs to /usr/local: Permission denied. Use --log-dir.` |
+| 17 | `cp config.yaml my.yaml`, then in `my.yaml` rename the policy to `Web Servers`, set `validityPeriod: P2D` and add `EC_P384` under `allowedValues`. Run step 12 with `--config ~/firefly/my.yaml --key-type EC_P384 --validity P30D` | `under policy "Web Servers"`, both certificates `ok` with EC P-384 keys, valid 2 days (capped from 30) |
+| 18 | `python3 firefly_serve.py --accept-terms --config nope.yaml` | `config file not found: …/nope.yaml` |
+
+Control plane and HSM can't be smoke-tested without a CyberArk tenant, network access, and (for HSM) a Luna partition. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
 
 ---
 
@@ -429,9 +536,9 @@ Workload Identity Manager is an add-on, so your tenant needs it. Create:
 
 ### On RHEL
 
-- Outbound HTTPS to your region's API:
+- Outbound HTTPS to your region's API. Set it as `bootstrap.vaas.url` in the config:
 
-  | Region | `--api-url` |
+  | Region | `url` |
   |---|---|
   | US (default) | `https://api.venafi.cloud` |
   | EU | `https://api.venafi.eu` |
@@ -441,20 +548,42 @@ Workload Identity Manager is an add-on, so your tenant needs it. Create:
 - `chmod 600` on the service account key
 - Ports 8008 and 8080 will listen on `0.0.0.0`. Check that firewalld isn't opening them with `sudo firewall-cmd --list-all`.
 
+### Config
+
+Copy the template and fill it in:
+
+```bash
+cp config.controlplane.example.yaml config.controlplane.yaml
+vi config.controlplane.yaml
+```
+
+```yaml
+bootstrap:
+  vaas:
+    url: https://api.venafi.cloud
+    auth:
+      clientID: 3f1c2a9e-1b2c-4d5e-8f90-123456789abc   # service account client ID (a UUID)
+      privateKeyFile: ~/firefly/svc-account.key        # chmod 600
+    csr:
+      instanceNaming: "{hostname}"   # unique per host; used in the CN of Firefly's CA
+```
+
+There's no `signer` and no `policies` section, because both come from the control plane. To keep it as your default instead of passing `--config` every time, save it as `config.yaml` (keep a copy of the developer one if you still want it).
+
 ### Run
 
 ```bash
-python3 firefly_serve.py --accept-terms \
-  --firefly-bin ./firefly \
-  --client-id 3f1c2a9e-1b2c-4d5e-8f90-123456789abc \
-  --key-file ~/firefly/svc-account.key \
-  --instance-name rhel-web-01
+python3 firefly_serve.py --accept-terms --firefly-bin ./firefly --config config.controlplane.yaml
 
 # other terminal
 python3 firefly_client.py --cn app1.example.com --policy "My Policy"
+
+# or in one shot
+python3 firefly_issue.py --accept-terms --firefly-bin ./firefly \
+  --config config.controlplane.yaml --policy "My Policy" --out certs --cn app1.example.com
 ```
 
-The generated config looks like this. There's no `signer` and no `policies`, because both come from the control plane:
+The effective config Firefly runs with adds the socket path, the hostname and the absolute key path:
 
 ```json
 {
@@ -467,7 +596,7 @@ The generated config looks like this. There's no `signer` and no `policies`, bec
 }
 ```
 
-**About `signer`:** the CyberArk docs list `signer.inMemory: true` as a local setting, but `firefly-pkcs11` v1.5.2 rejected it in control plane mode with `signer: Forbidden: cannot be set when bootstrap.vaas is set`. The script leaves it out. If the standard build on your box asks for it once it can reach the API, add it to `build_config()` in `firefly_serve.py`. It's one line.
+**About `signer`:** the CyberArk docs list `signer.inMemory: true` as a local setting, but `firefly-pkcs11` v1.5.2 rejected it in control plane mode with `signer: Forbidden: cannot be set when bootstrap.vaas is set`. The template leaves it out. If the standard build on your box asks for it once it can reach the API, add `signer: {inMemory: true}` to your control plane config. No script change is needed.
 
 ---
 
@@ -480,12 +609,12 @@ Moving the CA key to a Luna HSM changes **the config, the control plane, and the
 | Where | Change |
 |---|---|
 | Control plane | Set the Sub CA provider to **Require HSM**, and enter the Luna **slot** (partition) and **PIN** there. They are not stored on the RHEL box |
-| `config.yaml` | Add `bootstrap.vaas.pkcs11.clientLibraryPath` pointing at the Luna PKCS#11 library. `firefly_serve.py --pkcs11-lib PATH` writes this |
+| Your control plane config | Uncomment the `pkcs11:` block under `bootstrap.vaas` and set `clientLibraryPath` to the Luna PKCS#11 library |
 | Binary | Use `firefly-pkcs11`. The standard build has no HSM support |
 | RHEL host | Install and configure the Luna client: `/etc/Chrystoki.conf`, NTLS certificates, and a partition assigned to this client. The user running Firefly must be able to use it |
-| Scripts | Nothing else. `firefly_client.py` works the same, because HSM mode only changes where Firefly's CA key lives |
+| Scripts | Nothing. `firefly_client.py` works the same, because HSM mode only changes where Firefly's CA key lives |
 
-So yes: apart from the one `--pkcs11-lib` flag, the changes are in the config and the control plane, plus setting up the Luna client on the host.
+So the changes are all in the config file and the control plane, plus setting up the Luna client on the host.
 
 ### Find the Luna library path
 
@@ -497,68 +626,51 @@ grep LibUNIX64 /etc/Chrystoki.conf
 
 Before involving Firefly, confirm the client can reach the partition with the Luna tools (for example, `/usr/safenet/lunaclient/bin/vtl verify`).
 
-### Run
+### Config and run
+
+In your control plane config:
+
+```yaml
+bootstrap:
+  vaas:
+    url: https://api.venafi.cloud
+    auth:
+      clientID: <uuid>
+      privateKeyFile: ~/firefly/svc-account.key
+    csr:
+      instanceNaming: "{hostname}"
+    pkcs11:
+      clientLibraryPath: /usr/safenet/lunaclient/lib/libCryptoki2_64.so
+```
 
 ```bash
 python3 firefly_serve.py --accept-terms \
-  --firefly-bin /usr/local/bin/firefly-pkcs11 \
-  --client-id <uuid> --key-file ~/firefly/svc-account.key \
-  --instance-name rhel-web-01 \
-  --pkcs11-lib /usr/safenet/lunaclient/lib/libCryptoki2_64.so
-```
-
-Generated config:
-
-```json
-{
-  "bootstrap": {"vaas": {
-    "url": "https://api.venafi.cloud",
-    "auth": {"clientID": "<uuid>", "privateKeyFile": "/home/you/firefly/svc-account.key"},
-    "csr": {"instanceNaming": "rhel-web-01"},
-    "pkcs11": {"clientLibraryPath": "/usr/safenet/lunaclient/lib/libCryptoki2_64.so"}
-  }},
-  "server": {"rest": {"uds": {"socketPath": "/run/user/1000/firefly/rest.sock"}}}
-}
+  --firefly-bin /usr/local/bin/firefly-pkcs11 --config config.controlplane.yaml
 ```
 
 ### Limits
 
-- **Untested.** `--pkcs11-lib` only writes the config key and checks that the library file exists. It has never been run against a Luna HSM.
-- **`firefly-pkcs11` can't run `--dev`.** Both developer bootstraps are refused (`selfsigned bootstrap is not allowed for pkcs11 supported firefly`). The script prints a hint if you try.
+- **Untested.** The scripts only check that the `clientLibraryPath` file exists. This has never been run against a Luna HSM.
+- **`firefly-pkcs11` can't run developer mode.** Both developer bootstraps (`selfSigned`) are refused (`selfsigned bootstrap is not allowed for pkcs11 supported firefly`). The script prints a hint if you try.
 - **Network isolation is off** in control plane mode, as above.
-
----
-
-## Smoke test
-
-Run these as a normal (non-root) user on RHEL 9 to confirm everything works. Every step and result below was observed in testing with the v1.10.6 binary.
-
-| # | Command | Expected result |
-|---|---|---|
-| 1 | `sha256sum firefly && ./firefly version` | SHA-256 `0df6d6b5…0e117a91`, and `GitVersion:"v1.10.6"` |
-| 2 | `python3 firefly_serve.py --dev --accept-terms --disable-mlock --firefly-bin ./firefly` (leave running) | Prints `Firefly is ready.` and the socket path |
-| 3 | `ls -la /run/user/$(id -u)/firefly/` | Directory mode `drwx------`. Contains `rest.sock`, `config.yaml`, `firefly.log`, `dev-root-ca.pem`, `trust/` |
-| 4 | `python3 firefly_client.py --cn test.example.com` | Prints the subject, issuer `CN=<hostname> dev CA`, SANs and validity. Writes `test.example.com.crt` and `test.example.com.key` (mode `0600`) |
-| 5 | `openssl verify -CAfile /run/user/$(id -u)/firefly/dev-root-ca.pem -untrusted test.example.com.crt test.example.com.crt` | `test.example.com.crt: OK` |
-| 6 | `python3 firefly_client.py --cn api.example.com --dns api.example.com --dns api.internal --mode csr --key-type RSA_2048 --validity PT12H` | SANs `api.example.com, api.internal`, valid 12 hours |
-| 7 | `python3 firefly_client.py --cn x.example.com --policy Nope` | Exit code 1, `Firefly refused the request (403): ... policy not found` |
-| 8 | Run step 2 again in a third terminal | `Firefly is already running on .../rest.sock` |
-| 9 | `ss -ltnp \| grep firefly` | No output: no TCP ports visible on the host in developer mode |
-| 10 | Ctrl-C in the server terminal | `Stopping Firefly...`. Only `firefly.log` is left in the run directory, and `pgrep -f "firefly run"` finds nothing |
-| 11 | Step 2 without `--disable-mlock`, with the default `memlock` limit | Exits with `Hint: Firefly couldn't lock its memory...` |
-| 12 | From another directory: `python3 ~/firefly/firefly_issue.py --dev --accept-terms --disable-mlock --firefly-bin ~/firefly/firefly --out certs --cn a.example.com --cn "b.example.com,b.internal"` | Two `ok` lines, `Done. Firefly stopped.`, exit code 0. `certs/` holds both `.crt`/`.key` pairs and `dev-root-ca.pem`. `~/firefly/` holds `firefly.log` and `firefly_issue.log` |
-| 13 | `openssl verify -CAfile certs/dev-root-ca.pem -untrusted certs/a.example.com.crt certs/a.example.com.crt` | `certs/a.example.com.crt: OK` |
-| 14 | Step 12 with `--key-type EC_P384` | `FAIL ... public key algorithm ECDSA (384) is not allowed`, exit code 1, Firefly still stopped |
-| 15 | After 12–14: `pgrep -f "firefly run"; ls -d /tmp/firefly-issue-*` | Nothing found: no process, no temporary directory |
-| 16 | `python3 firefly_issue.py --dev --accept-terms --cn x --log-dir /usr/local` | `can't write logs to /usr/local: Permission denied. Use --log-dir.` |
-
-Control plane and HSM can't be smoke-tested without a CyberArk tenant, network access, and (for HSM) a Luna partition. See [What has and hasn't been tested](#what-has-and-hasnt-been-tested).
 
 ---
 
 ## Troubleshooting
 
-All of these errors were seen during testing. `firefly_serve.py` prints a hint for most of them.
+All of these errors were seen during testing. The scripts print a hint for most of them.
+
+### `PyYAML is needed to read config.yaml`
+
+Install it: `sudo dnf install -y python3-pyyaml` (or `python3 -m pip install --user pyyaml`).
+
+### `config file not found` / `is not valid YAML` / `'bootstrap' must contain exactly one of ...`
+
+The scripts look for `config.yaml` **in their own directory**, not the directory you're in. Keep `config.yaml` next to the scripts, or pass `--config`. For YAML errors, the message gives the line and column; the usual cause is indentation (use spaces, not tabs). `bootstrap` needs exactly one of `selfSigned` (developer) or `vaas` (control plane).
+
+### `Hint: Firefly rejected the config`
+
+The file is valid YAML but Firefly doesn't accept a setting in it. The end of `firefly.log` (printed with the hint) names the setting.
 
 ### Firefly exits: `failed to mlock`
 
@@ -601,19 +713,27 @@ The run directory is `0700`, so only the user who started the server can connect
 
 ### `selfsigned bootstrap is not allowed for pkcs11 supported firefly`
 
-You used `firefly-pkcs11` with `--dev`. Use the standard `firefly` binary.
+You used `firefly-pkcs11` with a developer config (`bootstrap.selfSigned`). Use the standard `firefly` binary.
+
+### `Firefly couldn't read the service account key`
+
+`bootstrap.vaas.auth.privateKeyFile` exists but isn't a PEM private key. Check the path in your config.
 
 ### `Firefly couldn't log in to the control plane`
 
-The log shows `Post "https://api.../v1/oauth/token/serviceaccount"`. Check outbound HTTPS and proxy settings, `--api-url` for your region, and that `--key-file` matches the public key registered for the service account.
+The log shows `Post "https://api.../v1/oauth/token/serviceaccount"`. Check outbound HTTPS and proxy settings, `bootstrap.vaas.url` for your region, and that `privateKeyFile` matches the public key registered for the service account.
 
-### `--client-id must be a UUID`
+### `bootstrap.vaas.auth.clientID must be a UUID`
 
 Use the service account's client ID, not its name.
 
+### `control plane mode needs --policy`
+
+`firefly_issue.py` can't guess a policy in control plane mode, because the policies live in your CyberArk configuration. Pass `--policy "<name>"`.
+
 ### Client: `403 ... policy not found` / `public key algorithm ... is not allowed`
 
-Check `--policy` (in developer mode it must match the server's `--policy`), and use a `--key-type` the policy allows. The developer policy allows `EC_P256` and `RSA_2048`.
+The policy name must match a `name:` under `policies` in the config Firefly is running with, and `--key-type` must be in that policy's `allowedValues`. The shipped developer policy is `Dev Policy` and allows `EC_P256` and `RSA_2048`.
 
 ---
 
@@ -621,7 +741,10 @@ Check `--policy` (in developer mode it must match the server's `--policy`), and 
 
 | Scenario | Status |
 |---|---|
-| Developer mode, standard `firefly` v1.10.6: serve, client (key and CSR modes, SANs, RSA), curl, stop on SIGINT and SIGTERM | Verified end to end |
+| Developer mode with the shipped `config.yaml`, standard `firefly` v1.10.6: serve, client (key and CSR modes, SANs, RSA), curl, stop on SIGINT and SIGTERM | Verified end to end |
+| Edited config (renamed policy, shorter `validityPeriod`, extra key type) via `--config`; `{hostname}` filled in; effective config written and removed | Verified |
+| Config checks: missing file, invalid YAML, no or two bootstrap modes, non-UUID client ID, missing key file, missing PKCS#11 library | Verified |
+| Python 3.9 with RHEL 9's PyYAML 5.4.1 and `cryptography` 36.0.1, fresh non-root user | Verified |
 | Developer mode as a non-root user with `--disable-mlock` | Verified |
 | No host-visible TCP ports in developer mode (`unshare --net`) | Verified |
 | Second server refused; another user denied access to the socket | Verified |
@@ -630,8 +753,8 @@ Check `--policy` (in developer mode it must match the server's `--policy`), and 
 | `firefly_issue.py`: cleanup after success, failure and SIGHUP (no process, no temp directory left) | Verified |
 | `firefly_issue.py`: logs written to the script's directory when run from elsewhere; unwritable log directory refused | Verified |
 | `firefly_serve.py` killed by SIGHUP (dropped SSH session) | Leaves its files behind; not handled. Use tmux/nohup or `firefly_issue.py` |
-| Input checks (UUID, missing key file, missing PKCS#11 library, `--dev` with control-plane flags) | Verified |
-| Control plane config accepted by the binary up to the API login | Verified |
+| Control plane config file accepted by the binary up to the API login | Verified |
 | Control plane bootstrap and issuance against a live tenant | **Not tested.** Needs network access and a service account |
 | Whether the standard build wants `signer` in control plane mode | **Unknown** |
-| HSM / Luna with `--pkcs11-lib` | **Not tested** |
+| HSM / Luna with `pkcs11.clientLibraryPath` | **Not tested** |
+| On an actual RHEL 9 host | **Not in the latest round:** tested on Ubuntu 24.04 with RHEL 9's Python, PyYAML and `cryptography` versions. Container images couldn't be downloaded in the test environment |
