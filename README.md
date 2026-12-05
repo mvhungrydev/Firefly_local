@@ -5,8 +5,8 @@ Three scripts for running CyberArk Workload Identity Manager (formerly Venafi Fi
 | Script | What it does | Needs |
 |---|---|---|
 | `firefly_serve.py` | Starts Firefly with `config.yaml` in the foreground, listening only on a Unix socket, until you press Ctrl-C or send SIGTERM | Python 3.9+, PyYAML |
-| `firefly_client.py` | Requests certificates from the running Firefly and writes `<cn>.crt` and `<cn>.key` | `httpx`, `cryptography` |
-| `firefly_issue.py` | **One shot:** starts Firefly with `config.yaml`, issues the certificates you list, then stops Firefly. Nothing is left running, so it's the easiest choice over SSH | PyYAML, `httpx`, `cryptography`, plus the two scripts above in the same directory |
+| `firefly_client.py` | Requests certificates from the running Firefly and writes `<cn>.crt` and `<cn>.key` | `curl`, `cryptography` |
+| `firefly_issue.py` | **One shot:** starts Firefly with `config.yaml`, issues the certificates you list, then stops Firefly. Nothing is left running, so it's the easiest choice over SSH | PyYAML, `curl`, `cryptography`, plus the two scripts above in the same directory |
 
 **Which to use:** to get certificates and be done, use `firefly_issue.py`. To keep Firefly running and request certificates over time (by hand, with curl, or from your own code), use `firefly_serve.py` plus `firefly_client.py`.
 
@@ -128,19 +128,20 @@ The client finds the socket automatically when both scripts run as the same user
 
 - RHEL 9, or another Linux with `util-linux` (`unshare`) and Python 3.9+. RHEL 9's system `python3` is 3.9, which is fine.
 - The standard `firefly` binary: **included in this package** (see [Getting the Firefly binary](#getting-the-firefly-binary))
-- Python packages. On RHEL 9:
+- Packages. Everything comes from RHEL 9's own repositories; no pip and no internet access to PyPI are needed:
 
   ```bash
-  sudo dnf install -y python3-pyyaml python3-pip python3-cryptography   # RHEL's packages work
-  python3 -m pip install --user httpx
+  rpm -q python3-pyyaml python3-cryptography curl     # often all installed already
+  sudo dnf install -y python3-pyyaml python3-cryptography curl   # for any that are missing
   ```
 
   | Package | Needed by |
   |---|---|
-  | PyYAML (`python3-pyyaml`, often already installed) | `firefly_serve.py`, `firefly_issue.py`: to read `config.yaml` |
-  | `httpx`, `cryptography` | `firefly_client.py`, `firefly_issue.py` |
+  | PyYAML (`python3-pyyaml`) | `firefly_serve.py`, `firefly_issue.py`: to read `config.yaml` |
+  | `curl` | `firefly_client.py`, `firefly_issue.py`: to talk to the socket (`--unix-socket`, any curl since 7.40) |
+  | `cryptography` (`python3-cryptography`) | `firefly_client.py`, `firefly_issue.py`: to read the issued certificate and, in CSR mode, to make the key |
 
-  Tested with RHEL 9's versions (PyYAML 5.4.1, `cryptography` 36.0.1) and with current releases. Without PyYAML, the scripts stop with the `dnf` command to fix it.
+  Tested with RHEL 9's versions (PyYAML 5.4.1, `cryptography` 36.0.1) and with current releases. Without PyYAML, the scripts stop with the `dnf` command to fix it; without curl, the client says `curl not found`.
 - For developer mode's network isolation as a normal user, unprivileged user namespaces must be enabled. They are by default on RHEL 9. Check that this prints a number greater than 0:
 
   ```bash
@@ -410,7 +411,7 @@ with FireflyClient(default_socket()) as ff:
     chain_pem = ff.sign_csr(csr_pem, "Dev Policy")
 ```
 
-Failures raise `httpx.HTTPStatusError`. `e.response.text` has Firefly's reason.
+Requests go through the system `curl` (with `--noproxy '*'` and `~/.curlrc` ignored), so no extra Python packages are needed. A refused request raises `firefly_client.FireflyRefused`, with `e.status_code` and `e.text` (Firefly's reason). If Firefly can't be reached, it raises `firefly_client.FireflyUnavailable`.
 
 ---
 
@@ -433,7 +434,7 @@ Starts Firefly with `config.yaml`, issues every certificate you list, and stops 
 |---|---|---|
 | `<cn>.crt` | `--out` | Leaf plus issuing CA |
 | `<cn>.key` | `--out` | Private key, mode `0600` |
-| `dev-root-ca.pem` | `--out` | Developer mode only: the root CA to trust. Saved before the temporary directory is deleted |
+| `dev-root-ca.pem` | `--out` | Developer mode only: the root CA to trust. Saved before the temporary directory is deleted. **Every run makes a new dev CA** and overwrites this file, so certificates from an earlier run into the same `--out` no longer verify against it. Use a separate `--out` per run, or issue everything in one run |
 | `firefly.log` | the script's directory (or `--log-dir`) | Firefly's own output from the **latest** run (overwritten each run) |
 | `firefly_issue.log` | the script's directory (or `--log-dir`) | The script's own messages, **appended** each run with a timestamp on every line, starting with the command line used |
 
@@ -705,9 +706,13 @@ Another `firefly_serve.py` is using the same run directory. Stop it, or use `--r
 
 `firefly_issue.py` writes its logs next to itself, and that directory isn't writable by you. Pass `--log-dir` with a directory you own, or keep the scripts in your home directory.
 
-### Client: bare `[Errno 13] Permission denied`
+### Client: `curl not found`
 
-This was seen after switching users with `su` (without `-`), which keeps the old user's environment. `SSL_CERT_FILE` or `REQUESTS_CA_BUNDLE` then points at a file the new user can't read, and `httpx` reads it on startup even though the socket uses no TLS. Use `su - user` or `sudo -iu user`, or unset those variables.
+Install it: `sudo dnf install -y curl`. On RHEL 9 it's almost always present already.
+
+### Client: `Can't talk to Firefly at ...: curl: (7) ... Couldn't connect to server`
+
+The socket file exists but nothing is listening on it, usually because Firefly crashed. Check `firefly.log` in the run directory and start `firefly_serve.py` again.
 
 ### Client: `no Firefly socket at ... Is firefly_serve.py running?`
 

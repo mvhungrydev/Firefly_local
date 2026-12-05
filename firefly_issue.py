@@ -5,7 +5,8 @@ Firefly. Nothing is left running, so it's safe to run over SSH with no
 tmux or nohup.
 
 Uses firefly_serve.py and firefly_client.py, which must sit in the same
-directory. Needs: pip install httpx cryptography pyyaml
+directory. Needs curl, plus on RHEL 9:
+dnf install python3-pyyaml python3-cryptography
 
 Firefly's settings come from config.yaml next to this script, or --config
 FILE, exactly as for firefly_serve.py. The default config is developer mode.
@@ -37,10 +38,10 @@ import tempfile
 import time
 from pathlib import Path
 
-import httpx
 from cryptography import x509
 
-from firefly_client import FireflyClient, make_key_and_csr
+from firefly_client import (FireflyClient, FireflyRefused, FireflyUnavailable,
+                            make_key_and_csr)
 from firefly_serve import add_server_args, server_from_args
 
 
@@ -144,14 +145,14 @@ def main():
                         key, csr = make_key_and_csr(cn, names, args.key_type)
                         chain = c.sign_csr(csr, policy, args.validity)
                     save(out, cn, chain, key, args.mode)
-                except httpx.HTTPStatusError as e:
+                except FireflyRefused as e:
                     failed += 1
-                    log(f"  FAIL  {cn}: Firefly refused ({e.response.status_code}): "
-                        f"{e.response.text.strip()}", err=True)
+                    log(f"  FAIL  {cn}: Firefly refused ({e.status_code}): {e.text}",
+                        err=True)
     except KeyboardInterrupt:
         log("Interrupted before finishing.", err=True)
         interrupted = True
-    except (RuntimeError, TimeoutError, httpx.TransportError) as e:
+    except (RuntimeError, TimeoutError, FileNotFoundError, FireflyUnavailable) as e:
         log(e, err=True)
         failed = failed or 1
     finally:

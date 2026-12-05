@@ -7,7 +7,8 @@ Two ways to get a certificate:
   --mode key  Firefly generates the private key and returns it (default)
   --mode csr  the key is generated here and only a CSR is sent
 
-Requires:  pip install httpx cryptography
+Requires:  curl (any version with --unix-socket, RHEL 9's is fine) and
+           cryptography (RHEL 9: dnf install python3-cryptography)
 
 Examples:
   python3 firefly_client.py --cn test.example.com
@@ -20,11 +21,13 @@ $FIREFLY_SOCKET, else $XDG_RUNTIME_DIR/firefly/rest.sock, else
 /tmp/firefly-<uid>/rest.sock.
 """
 import argparse
+import json
 import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
-import httpx
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -40,8 +43,22 @@ def default_socket():
     return f"/tmp/firefly-{os.getuid()}/rest.sock"
 
 
+class FireflyUnavailable(Exception):
+    """curl couldn't reach Firefly (no listener, timeout, ...)."""
+
+
+class FireflyRefused(Exception):
+    """Firefly answered with an HTTP error. .status_code and .text hold its reply."""
+    def __init__(self, status_code, text):
+        super().__init__(f"Firefly refused the request ({status_code}): {text}")
+        self.status_code, self.text = status_code, text
+
+
 class FireflyClient:
     def __init__(self, socket_path, timeout=30):
+        self.curl = shutil.which("curl")
+        if not self.curl:
+            raise FileNotFoundError("curl not found (RHEL 9: sudo dnf install curl)")
         try:
             os.stat(socket_path)
         except PermissionError:
@@ -51,12 +68,36 @@ class FireflyClient:
         except FileNotFoundError:
             raise FileNotFoundError(f"no Firefly socket at {socket_path}. "
                                     f"Is firefly_serve.py running?") from None
-        # Plain http: the Unix socket has no TLS. The hostname is ignored.
-        self.http = httpx.Client(transport=httpx.HTTPTransport(uds=socket_path),
-                                 base_url="http://firefly", timeout=timeout)
+        self.socket_path, self.timeout = socket_path, timeout
+
+    def _post(self, path, payload):
+        """POST JSON over the socket with curl. Returns the decoded JSON reply."""
+        cmd = [self.curl,
+               "-q",                    # ignore ~/.curlrc (must come first)
+               "-sS",                   # no progress bar, but do print errors
+               "--unix-socket", self.socket_path,
+               "--noproxy", "*",        # never send this to an HTTP proxy
+               "--max-time", str(self.timeout),
+               "-X", "POST", "-H", "Content-Type: application/json",
+               "--data-binary", "@-",   # body from stdin, not the command line
+               "-w", "\n%{http_code}",  # status code on its own last line
+               # Plain http: the Unix socket has no TLS. The hostname is ignored.
+               f"http://firefly{path}"]
+        try:
+            r = subprocess.run(cmd, input=json.dumps(payload), capture_output=True,
+                               text=True, timeout=self.timeout + 5)
+        except subprocess.TimeoutExpired:
+            raise FireflyUnavailable(f"no reply from Firefly within {self.timeout}s") from None
+        if r.returncode != 0:
+            raise FireflyUnavailable(r.stderr.strip() or f"curl exited {r.returncode}")
+        body, _, code = r.stdout.rpartition("\n")
+        status = int(code) if code.isdigit() else 0
+        if status >= 400 or status == 0:
+            raise FireflyRefused(status, body.strip())
+        return json.loads(body)
 
     def close(self):
-        self.http.close()
+        pass  # nothing to close: each request is its own curl process
 
     def __enter__(self):
         return self
@@ -69,26 +110,22 @@ class FireflyClient:
         """Firefly generates the key. Returns (chain_pem, private_key_pem).
         chain_pem is leaf + issuing CA (no root). Validity above the policy's
         maximum is silently capped by Firefly."""
-        r = self.http.post("/v1/certificaterequest", json={
+        data = self._post("/v1/certificaterequest", {
             "subject": {"commonName": common_name},
             "altNames": {"dnsNames": dns_names or [common_name]},
             "keyType": key_type,
             "validityPeriod": validity,
             "policyName": policy,
         })
-        r.raise_for_status()
-        data = r.json()
         return data["certificateChain"], data["privateKey"]
 
     def sign_csr(self, csr_pem, policy, validity="P1D"):
         """You keep the key; Firefly only signs. Returns chain_pem."""
-        r = self.http.post("/v1/certificatesigningrequest", json={
+        return self._post("/v1/certificatesigningrequest", {
             "request": csr_pem,
             "validityPeriod": validity,
             "policyName": policy,
-        })
-        r.raise_for_status()
-        return r.json()["certificateChain"]
+        })["certificateChain"]
 
 
 def make_key_and_csr(common_name, dns_names, key_type):
@@ -136,10 +173,9 @@ def main():
                 chain = c.sign_csr(csr, args.policy, args.validity)
     except (FileNotFoundError, PermissionError) as e:
         sys.exit(str(e))
-    except httpx.HTTPStatusError as e:
-        sys.exit(f"Firefly refused the request ({e.response.status_code}): "
-                 f"{e.response.text.strip()}")
-    except httpx.TransportError as e:
+    except FireflyRefused as e:
+        sys.exit(str(e))
+    except FireflyUnavailable as e:
         sys.exit(f"Can't talk to Firefly at {args.socket}: {e}")
 
     out = Path(args.out)
