@@ -628,25 +628,31 @@ Before involving Firefly, confirm the client can reach the partition with the Lu
 
 ### Config and run
 
-In your control plane config:
+Keep a separate config for HSM mode, so the regular control plane config stays usable with the standard binary:
+
+```bash
+cp config.controlplane.yaml config.controlplane-hsm.yaml
+vi config.controlplane-hsm.yaml
+```
+
+Add the `pkcs11:` block under `bootstrap.vaas`, keeping your `url`, `auth` and `csr` settings as they are:
 
 ```yaml
 bootstrap:
   vaas:
-    url: https://api.venafi.cloud
-    auth:
-      clientID: <uuid>
-      privateKeyFile: ~/firefly/svc-account.key
-    csr:
-      instanceNaming: "{hostname}"
+    # ... url, auth, csr as before ...
     pkcs11:
-      clientLibraryPath: /usr/safenet/lunaclient/lib/libCryptoki2_64.so
+      clientLibraryPath: /usr/safenet/lunaclient/lib/libCryptoki2_64.so   # grep LibUNIX64 /etc/Chrystoki.conf
 ```
 
+Start Firefly with the `firefly-pkcs11` binary and that config. Requesting certificates is unchanged:
+
 ```bash
-python3 firefly_serve.py --accept-terms \
-  --firefly-bin /usr/local/bin/firefly-pkcs11 --config config.controlplane.yaml
+python3 firefly_serve.py --accept-terms --firefly-bin ./firefly-pkcs11 --config config.controlplane-hsm.yaml
+python3 firefly_client.py --cn app1.example.com --policy "My Policy"    # unchanged
 ```
+
+**Use the `firefly-pkcs11` binary every time you use this config.** In testing, the standard `firefly` binary also accepted the `pkcs11:` block without any error, so the scripts won't warn you if you start it with the wrong one.
 
 ### Limits
 
