@@ -5,8 +5,8 @@ Firefly. Nothing is left running, so it's safe to run over SSH with no
 tmux or nohup.
 
 Uses firefly_serve.py and firefly_client.py, which must sit in the same
-directory. Needs curl, plus on RHEL 9:
-dnf install python3-pyyaml python3-cryptography
+directory, with the bundled yaml/ folder. Needs curl, plus on RHEL 9:
+dnf install python3-cryptography
 
 Firefly's settings come from config.yaml next to this script, or --config
 FILE, exactly as for firefly_serve.py. The default config is developer mode.

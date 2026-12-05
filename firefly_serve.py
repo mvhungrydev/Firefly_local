@@ -28,7 +28,7 @@ $XDG_RUNTIME_DIR/firefly, else /tmp/firefly-<uid>):
   firefly.log            Firefly's output (kept after exit)
   dev-root-ca.pem        developer mode only: the root CA to trust
 
-Needs Python 3.9+ and PyYAML (RHEL 9: dnf install python3-pyyaml).
+Needs Python 3.9+. PyYAML is bundled as the yaml/ folder next to this script.
 """
 import argparse
 import copy
@@ -44,13 +44,22 @@ import time
 import uuid
 from pathlib import Path
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+
+# PyYAML ships with these scripts as the yaml/ folder next to them, so nothing
+# needs installing. Running a script puts its own directory first on sys.path,
+# so the bundled copy is found; the fallback covers code that imports this
+# module from somewhere else.
 try:
     import yaml
-except ImportError:  # pragma: no cover - message for the user
-    sys.exit("PyYAML is needed to read config.yaml. On RHEL 9: "
-             "sudo dnf install -y python3-pyyaml  (or: python3 -m pip install --user pyyaml)")
-
-SCRIPT_DIR = Path(__file__).resolve().parent
+except ImportError:
+    sys.path.insert(0, str(SCRIPT_DIR))
+    try:
+        import yaml
+    except ImportError:  # pragma: no cover - message for the user
+        sys.exit(f"PyYAML not found: the yaml/ folder that ships with these scripts "
+                 f"is missing from {SCRIPT_DIR}. Copy it back from the package "
+                 f"(or: sudo dnf install -y python3-pyyaml)")
 DEFAULT_CONFIG = SCRIPT_DIR / "config.yaml"
 
 

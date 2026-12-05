@@ -4,9 +4,9 @@ Three scripts for running CyberArk Workload Identity Manager (formerly Venafi Fi
 
 | Script | What it does | Needs |
 |---|---|---|
-| `firefly_serve.py` | Starts Firefly with `config.yaml` in the foreground, listening only on a Unix socket, until you press Ctrl-C or send SIGTERM | Python 3.9+, PyYAML |
+| `firefly_serve.py` | Starts Firefly with `config.yaml` in the foreground, listening only on a Unix socket, until you press Ctrl-C or send SIGTERM | Python 3.9+ (PyYAML is bundled) |
 | `firefly_client.py` | Requests certificates from the running Firefly and writes `<cn>.crt` and `<cn>.key` | `curl`, `cryptography` |
-| `firefly_issue.py` | **One shot:** starts Firefly with `config.yaml`, issues the certificates you list, then stops Firefly. Nothing is left running, so it's the easiest choice over SSH | PyYAML, `curl`, `cryptography`, plus the two scripts above in the same directory |
+| `firefly_issue.py` | **One shot:** starts Firefly with `config.yaml`, issues the certificates you list, then stops Firefly. Nothing is left running, so it's the easiest choice over SSH | `curl`, `cryptography`, plus the two scripts above and the bundled `yaml/` folder in the same directory |
 
 **Which to use:** to get certificates and be done, use `firefly_issue.py`. To keep Firefly running and request certificates over time (by hand, with curl, or from your own code), use `firefly_serve.py` plus `firefly_client.py`.
 
@@ -20,11 +20,12 @@ Three scripts for running CyberArk Workload Identity Manager (formerly Venafi Fi
 | `firefly_serve.py` | Server script |
 | `firefly_client.py` | Client script |
 | `firefly_issue.py` | One-shot script: start, issue, stop |
+| `yaml/` | **PyYAML 6.0.2, bundled** (pure Python, MIT licence in `yaml/LICENSE`), so nothing has to be installed to read `config.yaml`. Keep it next to the scripts |
 | `README.md` | This file |
 
 Unzip everything into one directory and run the commands below from there. The bundled binary is used as `./firefly`. If unzip didn't keep the executable bit, run `chmod +x firefly firefly_serve.py firefly_client.py firefly_issue.py`. Using the bundled binary means you also accept the Venafi/CyberArk Terms of Use (see `--accept-terms`).
 
-Keep the scripts and `config.yaml` in the same directory: the scripts read `config.yaml` from their own directory by default, `firefly_issue.py` imports the other two scripts, and so does your own code if you `import firefly_client`. Tested with Firefly **v1.10.6** (standard build) on Python 3.9 (with RHEL 9's PyYAML 5.4.1 and `cryptography` 36.0.1) and Python 3.13 (`cryptography` 50).
+Keep the scripts, the `yaml/` folder and `config.yaml` in the same directory: the scripts read `config.yaml` from their own directory by default, load PyYAML from the bundled `yaml/` folder, `firefly_issue.py` imports the other two scripts, and so does your own code if you `import firefly_client`. Tested with Firefly **v1.10.6** (standard build) on Python 3.9 (with RHEL 9's `cryptography` 36.0.1) and Python 3.13 (`cryptography` 50), using the bundled PyYAML 6.0.2 with no PyYAML installed.
 
 - [Quick start](#quick-start)
 - [Requirements](#requirements)
@@ -128,20 +129,20 @@ The client finds the socket automatically when both scripts run as the same user
 
 - RHEL 9, or another Linux with `util-linux` (`unshare`) and Python 3.9+. RHEL 9's system `python3` is 3.9, which is fine.
 - The standard `firefly` binary: **included in this package** (see [Getting the Firefly binary](#getting-the-firefly-binary))
-- Packages. Everything comes from RHEL 9's own repositories; no pip and no internet access to PyPI are needed:
+- Packages. PyYAML is **bundled** as the `yaml/` folder, so it doesn't need installing. The rest comes from RHEL 9's own repositories; no pip and no internet access to PyPI are needed:
 
   ```bash
-  rpm -q python3-pyyaml python3-cryptography curl     # often all installed already
-  sudo dnf install -y python3-pyyaml python3-cryptography curl   # for any that are missing
+  rpm -q python3-cryptography curl     # often both installed already
+  sudo dnf install -y python3-cryptography curl   # for any that are missing
   ```
 
   | Package | Needed by |
   |---|---|
-  | PyYAML (`python3-pyyaml`) | `firefly_serve.py`, `firefly_issue.py`: to read `config.yaml` |
+  | PyYAML: **bundled** in `yaml/`, nothing to install | `firefly_serve.py`, `firefly_issue.py`: to read `config.yaml` |
   | `curl` | `firefly_client.py`, `firefly_issue.py`: to talk to the socket (`--unix-socket`, any curl since 7.40) |
   | `cryptography` (`python3-cryptography`) | `firefly_client.py`, `firefly_issue.py`: to read the issued certificate and, in CSR mode, to make the key |
 
-  Tested with RHEL 9's versions (PyYAML 5.4.1, `cryptography` 36.0.1) and with current releases. Without PyYAML, the scripts stop with the `dnf` command to fix it; without curl, the client says `curl not found`.
+  Tested with RHEL 9's `cryptography` 36.0.1 and with current releases. If the `yaml/` folder is missing, the scripts say so; without curl, the client says `curl not found`.
 - For developer mode's network isolation as a normal user, unprivileged user namespaces must be enabled. They are by default on RHEL 9. Check that this prints a number greater than 0:
 
   ```bash
@@ -667,9 +668,9 @@ python3 firefly_client.py --cn app1.example.com --policy "My Policy"    # unchan
 
 All of these errors were seen during testing. The scripts print a hint for most of them.
 
-### `PyYAML is needed to read config.yaml`
+### `PyYAML not found: the yaml/ folder that ships with these scripts is missing`
 
-Install it: `sudo dnf install -y python3-pyyaml` (or `python3 -m pip install --user pyyaml`).
+The bundled `yaml/` folder isn't next to the scripts. Copy it back from the package (it must sit in the same directory as `firefly_serve.py`). Installing `python3-pyyaml` with `dnf` also works.
 
 ### `config file not found` / `is not valid YAML` / `'bootstrap' must contain exactly one of ...`
 
@@ -755,7 +756,7 @@ The policy name must match a `name:` under `policies` in the config Firefly is r
 | Developer mode with the shipped `config.yaml`, standard `firefly` v1.10.6: serve, client (key and CSR modes, SANs, RSA), curl, stop on SIGINT and SIGTERM | Verified end to end |
 | Edited config (renamed policy, shorter `validityPeriod`, extra key type) via `--config`; `{hostname}` filled in; effective config written and removed | Verified |
 | Config checks: missing file, invalid YAML, no or two bootstrap modes, non-UUID client ID, missing key file, missing PKCS#11 library | Verified |
-| Python 3.9 with RHEL 9's PyYAML 5.4.1 and `cryptography` 36.0.1, fresh non-root user | Verified |
+| Python 3.9 with RHEL 9's `cryptography` 36.0.1 and the bundled PyYAML 6.0.2 (no PyYAML installed), fresh non-root user | Verified |
 | Developer mode as a non-root user with `--disable-mlock` | Verified |
 | No host-visible TCP ports in developer mode (`unshare --net`) | Verified |
 | Second server refused; another user denied access to the socket | Verified |
@@ -768,4 +769,4 @@ The policy name must match a `name:` under `policies` in the config Firefly is r
 | Control plane bootstrap and issuance against a live tenant | **Not tested.** Needs network access and a service account |
 | Whether the standard build wants `signer` in control plane mode | **Unknown** |
 | HSM / Luna with `pkcs11.clientLibraryPath` | **Not tested** |
-| On an actual RHEL 9 host | **Not in the latest round:** tested on Ubuntu 24.04 with RHEL 9's Python, PyYAML and `cryptography` versions. Container images couldn't be downloaded in the test environment |
+| On an actual RHEL 9 host | **Not in the latest round:** tested on Ubuntu 24.04 with RHEL 9's Python and `cryptography` versions. Container images couldn't be downloaded in the test environment |
