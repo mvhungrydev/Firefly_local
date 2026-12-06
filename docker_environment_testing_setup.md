@@ -33,7 +33,7 @@ What the flags do:
 
 - `--hostname rhel-web-01`: the dev CA is named `<hostname> dev CA`, so the output matches the README.
 - `--platform linux/amd64`: the Firefly binary is x86-64.
-- `--ulimit memlock=-1:-1`: lets Firefly lock its memory, so you **don't** need `--disable-mlock`.
+- `--ulimit memlock=-1:-1`: lets Firefly lock its memory
 - `sleep infinity`: keeps the container running so you can open shells into it.
 - No `-p`: ports 8008/8080, which Firefly always opens, stay inside the container's network and can't be reached from your PC.
 
@@ -124,7 +124,6 @@ Expected: two `ok` lines, `Done. Firefly stopped.`, then `certs/test.example.com
 The README's smoke test, adjusted for the container:
 
 - Add **`--no-isolate`** to each `firefly_serve.py` / `firefly_issue.py` command. Docker doesn't let a process inside a container create its own network namespace, which is what the scripts' isolation uses. The container's own network already keeps Firefly's TCP ports off your PC.
-- **`--disable-mlock` isn't needed**, because of `--ulimit memlock=-1:-1`.
 - `docker exec` shells have no `$XDG_RUNTIME_DIR`, so the run directory is **`/tmp/firefly-$(id -u)`**, not `/run/user/<uid>/firefly`.
 
 In every shell, set:
